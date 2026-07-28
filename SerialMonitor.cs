@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.IO.Ports;
 using System.Linq;
 using System.Reflection;
@@ -83,13 +84,33 @@ namespace Esp32SerialMonitor
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
+            TableLayoutPanel headerLayout = new TableLayoutPanel();
+            headerLayout.Dock = DockStyle.Top;
+            headerLayout.Height = 72;
+            headerLayout.ColumnCount = 2;
+            headerLayout.RowCount = 1;
+            headerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            headerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72F));
+            headerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            headerLayout.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(headerLayout, 0, 0);
+
             Label titleLabel = new Label();
             titleLabel.Text = "ESP32 Monitor";
             titleLabel.Font = new Font("Segoe UI Semibold", 20F, FontStyle.Bold, GraphicsUnit.Point);
             titleLabel.ForeColor = Color.FromArgb(24, 36, 51);
             titleLabel.AutoSize = true;
-            titleLabel.Margin = new Padding(0, 0, 0, 14);
-            root.Controls.Add(titleLabel, 0, 0);
+            titleLabel.Anchor = AnchorStyles.Left;
+            titleLabel.Margin = new Padding(0);
+            headerLayout.Controls.Add(titleLabel, 0, 0);
+
+            PictureBox companyLogo = new PictureBox();
+            companyLogo.AccessibleName = "Logo firmy King of the Lock";
+            companyLogo.Dock = DockStyle.Fill;
+            companyLogo.SizeMode = PictureBoxSizeMode.Zoom;
+            companyLogo.Margin = new Padding(4, 0, 0, 0);
+            companyLogo.Image = LoadEmbeddedLogo();
+            headerLayout.Controls.Add(companyLogo, 1, 0);
 
             Panel connectionCard = new Panel();
             connectionCard.Dock = DockStyle.Top;
@@ -227,6 +248,22 @@ namespace Esp32SerialMonitor
 
             RefreshPorts(false);
             AppendSystemMessage("Wybierz port COM i kliknij „Połącz”.");
+        }
+
+        private static Image LoadEmbeddedLogo()
+        {
+            using (Stream logoStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("KotlLogo"))
+            {
+                if (logoStream == null)
+                {
+                    return null;
+                }
+
+                using (Image embeddedImage = Image.FromStream(logoStream))
+                {
+                    return new Bitmap(embeddedImage);
+                }
+            }
         }
 
         private static Label CreateFieldLabel(string text)
