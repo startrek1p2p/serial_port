@@ -4,7 +4,10 @@ param()
 $ErrorActionPreference = "Stop"
 
 $projectDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
-$sourcePath = Join-Path $projectDirectory "SerialMonitor.cs"
+$sourcePaths = @(
+    (Join-Path $projectDirectory "SerialMonitor.cs"),
+    (Join-Path $projectDirectory "RemoteMonitorService.cs")
+)
 $manifestPath = Join-Path $projectDirectory "app.manifest"
 $logoSvgPath = Join-Path $projectDirectory "LOGO_KOTL.svg"
 $logoPngPath = Join-Path $projectDirectory "LOGO_KOTL.png"
@@ -86,8 +89,9 @@ if (-not (Test-Path -LiteralPath $outputDirectory)) {
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `
+    /reference:System.Net.Http.dll `
     /reference:System.Windows.Forms.dll `
-    "$sourcePath"
+    $sourcePaths
 
 if ($LASTEXITCODE -ne 0) {
     throw "Kompilacja nie powiodła się."
