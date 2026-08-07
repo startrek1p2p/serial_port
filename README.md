@@ -26,6 +26,14 @@ dane w pamięci i będzie ponawiał próbę w tle.
 Adres kanału jest skonfigurowany przez administratora. Użytkownik nie musi
 wprowadzać adresu serwera, tokenu ani żadnych innych parametrów.
 
+## Podgląd WWW
+
+Zawartość pliku `serial-live-viewer.html` należy wkleić na podstronie:
+
+<https://www.kingofthelock.pl/serial_monitor/>
+
+Podstrona wyświetla przesyłane dane w postaci ciągłego terminala szeregowego.
+
 Odebrane dane pojawią się w ciemnym oknie monitora. Aby wysłać polecenie do
 ESP32, wpisz je w dolnym polu i naciśnij Enter lub kliknij **Wyślij**.
 

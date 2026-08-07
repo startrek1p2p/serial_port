@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>ESP32 Monitor — podgląd zdalny</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #11161d;
+      --panel: #1a222c;
+      --terminal: #0b1118;
+      --border: #2c3947;
+      --text: #e2e8f0;
+      --muted: #8fa0b4;
+      --accent: #63b3ed;
+      --success: #48bb78;
+      --warning: #ecc94b;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--page);
+      color: var(--text);
+      font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
+    }
+
+    .page {
+      width: min(1200px, 100%);
+      min-height: 100vh;
+      margin: 0 auto;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 14px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    h1 {
+      margin: 0 auto 0 0;
+      font-size: 19px;
+      font-weight: 650;
+    }
+
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--warning);
+      box-shadow: 0 0 0 3px rgb(236 201 75 / 12%);
+    }
+
+    .status.connected .status-dot {
+      background: var(--success);
+      box-shadow: 0 0 0 3px rgb(72 187 120 / 12%);
+    }
+
+    button,
+    .auto-scroll {
+      min-height: 38px;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: #202b37;
+      color: var(--text);
+      font: inherit;
+    }
+
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button:focus-visible,
+    input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .auto-scroll {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+    }
+
+    .terminal {
+      flex: 1;
+      min-height: 520px;
+      margin: 0;
+      padding: 20px;
+      overflow: auto;
+      background: var(--terminal);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      font: 15px/1.55 Consolas, "Cascadia Mono", "Courier New", monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      tab-size: 4;
+    }
+
+    .terminal:empty::before {
+      content: "Czekam na dane z ESP32…";
+      color: var(--muted);
+    }
+
+    .hint {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    @media (max-width: 700px) {
+      .page { padding: 12px; }
+      h1 { width: 100%; }
+      .terminal { min-height: 65vh; padding: 14px; font-size: 13px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <section class="toolbar" aria-label="Sterowanie terminalem">
+      <h1>ESP32 Monitor</h1>
+
+      <div id="status" class="status" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="statusText">Łączenie…</span>
+      </div>
+
+      <label class="auto-scroll">
+        <input id="autoScroll" type="checkbox" checked>
+        Autoprzewijanie
+      </label>
+      <button id="pauseButton" type="button">Pauza</button>
+      <button id="clearButton" type="button">Wyczyść</button>
+      <button id="downloadButton" type="button">Pobierz log</button>
+    </section>
+
+    <pre id="terminal" class="terminal" aria-label="Dane odebrane z ESP32" aria-live="off"></pre>
+    <p class="hint">Widok aktualizuje się na żywo, gdy w aplikacji ESP32 Monitor jest włączony zdalny podgląd.</p>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      // Stały temat używany obecnie przez aplikację ESP32 Monitor.
+      const TOPIC = "kotl-serial-069tjbkhj57qsrf3co24sxg08xyglhcq";
+      const CLEAR_MARKER_KEY = `esp32-monitor-clear-marker:${TOPIC}`;
+      const MAX_VISIBLE_CHARACTERS = 500000;
+
+      const terminal = document.getElementById("terminal");
+      const status = document.getElementById("status");
+      const statusText = document.getElementById("statusText");
+      const autoScroll = document.getElementById("autoScroll");
+      const pauseButton = document.getElementById("pauseButton");
+      const clearButton = document.getElementById("clearButton");
+      const downloadButton = document.getElementById("downloadButton");
+
+      let paused = false;
+      let pausedBuffer = "";
+      let lastMessageId = null;
+      let stream = null;
+
+      function loadClearMarker() {
+        try {
+          return localStorage.getItem(CLEAR_MARKER_KEY);
+        } catch (error) {
+          console.warn("Nie można odczytać zapamiętanego punktu czyszczenia:", error);
+          return null;
+        }
+      }
+
+      function saveClearMarker(marker) {
+        try {
+          localStorage.setItem(CLEAR_MARKER_KEY, marker);
+        } catch (error) {
+          console.warn("Nie można zapamiętać punktu czyszczenia:", error);
+        }
+      }
+
+      function setConnectionState(connected, text) {
+        status.classList.toggle("connected", connected);
+        statusText.textContent = text;
+      }
+
+      function appendText(text) {
+        if (!text) return;
+
+        if (paused) {
+          pausedBuffer += text;
+          if (pausedBuffer.length > MAX_VISIBLE_CHARACTERS) {
+            pausedBuffer = pausedBuffer.slice(-MAX_VISIBLE_CHARACTERS);
+          }
+          return;
+        }
+
+        terminal.textContent += text;
+        if (terminal.textContent.length > MAX_VISIBLE_CHARACTERS) {
+          terminal.textContent = terminal.textContent.slice(-MAX_VISIBLE_CHARACTERS);
+        }
+
+        if (autoScroll.checked) {
+          terminal.scrollTop = terminal.scrollHeight;
+        }
+      }
+
+      function connect() {
+        const since = loadClearMarker() || "10m";
+        const streamUrl =
+          `https://ntfy.sh/${encodeURIComponent(TOPIC)}/sse?since=${encodeURIComponent(since)}`;
+
+        stream = new EventSource(streamUrl);
+
+        stream.onopen = () => {
+          setConnectionState(true, "Połączono");
+        };
+
+        stream.onmessage = (event) => {
+          try {
+            const message = JSON.parse(event.data);
+            if (message.event === "message" && typeof message.message === "string") {
+              if (typeof message.id === "string" && message.id) {
+                lastMessageId = message.id;
+              }
+              appendText(message.message);
+            }
+          } catch (error) {
+            console.error("Nie udało się odczytać wiadomości:", error);
+          }
+        };
+
+        stream.onerror = () => {
+          setConnectionState(false, "Przerwano — ponawianie…");
+        };
+      }
+
+      connect();
+
+      pauseButton.addEventListener("click", () => {
+        paused = !paused;
+        pauseButton.textContent = paused ? "Wznów" : "Pauza";
+        pauseButton.setAttribute("aria-pressed", String(paused));
+
+        if (!paused && pausedBuffer) {
+          const bufferedText = pausedBuffer;
+          pausedBuffer = "";
+          appendText(bufferedText);
+        }
+      });
+
+      clearButton.addEventListener("click", () => {
+        const marker = lastMessageId || String(Math.floor(Date.now() / 1000));
+        saveClearMarker(marker);
+        terminal.textContent = "";
+        pausedBuffer = "";
+      });
+
+      downloadButton.addEventListener("click", () => {
+        const now = new Date();
+        const timestamp = now.toISOString().replaceAll(":", "-").replace("T", "_").slice(0, 19);
+        const blob = new Blob([terminal.textContent], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `esp32-log_${timestamp}.txt`;
+        link.click();
+        URL.revokeObjectURL(url);
+      });
+
+      window.addEventListener("beforeunload", () => {
+        if (stream) stream.close();
+      });
+    })();
+  </script>
+</body>
+</html>
