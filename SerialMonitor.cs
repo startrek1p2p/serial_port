@@ -26,7 +26,7 @@ namespace Esp32SerialMonitor
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            Application.ThreadException += delegate (object sender, System.Threading.ThreadExceptionEventArgs e)
             {
                 MessageBox.Show(
                     "Wystąpił nieoczekiwany błąd:\n\n" + e.Exception.Message,
@@ -78,6 +78,7 @@ namespace Esp32SerialMonitor
 
             remoteMonitorService = new RemoteMonitorService();
             remoteMonitorService.StateChanged += RemoteMonitorStateChanged;
+            remoteMonitorService.DiagnosticMessage += RemoteMonitorDiagnosticMessage;
             remoteMonitorService.QueueOverflowed += RemoteMonitorQueueOverflowed;
             remoteMonitorService.SessionExpiring += RemoteMonitorSessionExpiring;
 
@@ -701,7 +702,7 @@ namespace Esp32SerialMonitor
                     remoteShareButton.Enabled = true;
                     remoteStatusLabel.Text = state == RemoteMonitorState.Connected
                         ? "● Podgląd aktywny"
-                        : "● Brak internetu — ponawianie";
+                        : "● Błąd wysyłania — ponawianie";
                     remoteStatusLabel.ForeColor = state == RemoteMonitorState.Connected
                         ? Color.FromArgb(31, 142, 82)
                         : Color.FromArgb(205, 130, 22);
@@ -712,6 +713,13 @@ namespace Esp32SerialMonitor
         private void RemoteMonitorQueueOverflowed()
         {
             ShowRemoteNotice("Utracono najstarszy fragment zdalnego logu — kolejka jest pełna.");
+        }
+
+        private void RemoteMonitorDiagnosticMessage(string message)
+        {
+            ShowRemoteNotice(
+                message + Environment.NewLine +
+                "Pełny log: " + RemoteMonitorService.DiagnosticLogPath);
         }
 
         private void RemoteMonitorSessionExpiring()

@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
@@ -20,6 +22,7 @@ namespace Esp32SerialMonitor
 
         private const int MaximumMessageBytes = 4096;
         private const int MaximumQueueBytes = 256 * 1024;
+        private static readonly object DiagnosticLogLock = new object();
         private static readonly TimeSpan SessionDuration = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan ExpirationWarningTime = TimeSpan.FromMinutes(25);
         private static readonly HttpClient HttpClient = CreateHttpClient();
@@ -34,8 +37,20 @@ namespace Esp32SerialMonitor
         private DateTime sessionStartedUtc;
 
         internal event Action<RemoteMonitorState> StateChanged;
+        internal event Action<string> DiagnosticMessage;
         internal event Action QueueOverflowed;
         internal event Action SessionExpiring;
+
+        internal static string DiagnosticLogPath
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ESP32 Monitor",
+                    "remote-monitor.log");
+            }
+        }
 
         internal bool IsActive
         {
@@ -64,6 +79,7 @@ namespace Esp32SerialMonitor
                 sessionStartedUtc = DateTime.UtcNow;
             }
 
+            WriteDiagnostic("Rozpoczęto sesję zdalnego podglądu.", false, null);
             RaiseStateChanged(RemoteMonitorState.Connected);
             timer.Change(1000, 1000);
         }
@@ -199,14 +215,33 @@ namespace Esp32SerialMonitor
 
                 try
                 {
+                    int chunkBytes = Encoding.UTF8.GetByteCount(chunk);
+                    WriteDiagnostic("Próba wysłania " + chunkBytes + " bajtów.", false, null);
                     using (StringContent content = new StringContent(chunk, Encoding.UTF8, "text/plain"))
                     using (HttpResponseMessage response = await HttpClient.PostAsync(RemoteTopicUrl, content).ConfigureAwait(false))
                     {
-                        response.EnsureSuccessStatusCode();
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            string responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            if (responseBody.Length > 500)
+                            {
+                                responseBody = responseBody.Substring(0, 500) + "...";
+                            }
+
+                            throw new HttpRequestException(
+                                "HTTP " + (int)response.StatusCode + " " + response.ReasonPhrase +
+                                (String.IsNullOrWhiteSpace(responseBody) ? String.Empty : ": " + responseBody));
+                        }
+
+                        WriteDiagnostic(
+                            "Wysłano " + chunkBytes + " bajtów; serwer odpowiedział HTTP " +
+                            (int)response.StatusCode + " " + response.ReasonPhrase + ".",
+                            false,
+                            null);
                     }
                     RaiseStateChanged(RemoteMonitorState.Connected);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     bool overflowed = false;
                     lock (bufferLock)
@@ -227,6 +262,10 @@ namespace Esp32SerialMonitor
                             overflowHandler();
                         }
                     }
+                    WriteDiagnostic(
+                        "Błąd wysyłania: " + GetExceptionMessage(ex),
+                        true,
+                        ex.ToString());
                     RaiseStateChanged(RemoteMonitorState.Retrying);
                     return;
                 }
@@ -260,9 +299,65 @@ namespace Esp32SerialMonitor
 
         private static HttpClient CreateHttpClient()
         {
+            // Aplikacja jest kompilowana dla .NET Framework, który bez jawnego
+            // ustawienia może próbować połączenia przy użyciu wyłączonego już TLS 1.0.
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             HttpClient client = new HttpClient();
             client.Timeout = TimeSpan.FromSeconds(8);
             return client;
+        }
+
+        private static string GetExceptionMessage(Exception exception)
+        {
+            StringBuilder message = new StringBuilder();
+            Exception current = exception;
+            while (current != null)
+            {
+                if (message.Length > 0)
+                {
+                    message.Append(" -> ");
+                }
+                message.Append(current.GetType().Name);
+                message.Append(": ");
+                message.Append(current.Message);
+                current = current.InnerException;
+            }
+            return message.ToString();
+        }
+
+        private void WriteDiagnostic(string message, bool notify, string details)
+        {
+            string logEntry = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + message;
+            if (!String.IsNullOrWhiteSpace(details))
+            {
+                logEntry += Environment.NewLine + details;
+            }
+
+            try
+            {
+                lock (DiagnosticLogLock)
+                {
+                    string directory = Path.GetDirectoryName(DiagnosticLogPath);
+                    Directory.CreateDirectory(directory);
+                    File.AppendAllText(
+                        DiagnosticLogPath,
+                        logEntry + Environment.NewLine,
+                        new UTF8Encoding(false));
+                }
+            }
+            catch
+            {
+                // Diagnostyka nie może zatrzymać monitora portu szeregowego.
+            }
+
+            if (notify)
+            {
+                Action<string> handler = DiagnosticMessage;
+                if (handler != null)
+                {
+                    handler(message);
+                }
+            }
         }
 
         private void RaiseStateChanged(RemoteMonitorState state)
