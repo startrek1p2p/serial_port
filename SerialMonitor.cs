@@ -26,7 +26,7 @@ namespace Esp32SerialMonitor
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            Application.ThreadException += delegate (object sender, System.Threading.ThreadExceptionEventArgs e)
             {
                 MessageBox.Show(
                     "Wystąpił nieoczekiwany błąd:\n\n" + e.Exception.Message,
@@ -50,11 +50,18 @@ namespace Esp32SerialMonitor
         private readonly TextBox inputTextBox;
         private readonly Button sendButton;
         private readonly Button clearButton;
+        private readonly Button remoteShareButton;
+        private readonly Label remoteStatusLabel;
         private readonly Timer portRefreshTimer;
         private readonly SerialPort serialPort;
+        private readonly RemoteMonitorService remoteMonitorService;
         private readonly object receiveLock = new object();
 
         private bool isClosing;
+        private bool closeCleanupStarted;
+        private bool closeCleanupCompleted;
+        private bool systemShutdownRequested;
+        private System.Threading.CancellationTokenSource closeCancellation;
 
         public MainForm()
         {
@@ -73,11 +80,18 @@ namespace Esp32SerialMonitor
             serialPort.DataReceived += SerialPortDataReceived;
             serialPort.ErrorReceived += SerialPortErrorReceived;
 
+            remoteMonitorService = new RemoteMonitorService();
+            remoteMonitorService.StateChanged += RemoteMonitorStateChanged;
+            remoteMonitorService.DiagnosticMessage += RemoteMonitorDiagnosticMessage;
+            remoteMonitorService.QueueOverflowed += RemoteMonitorQueueOverflowed;
+            remoteMonitorService.SessionExpiring += RemoteMonitorSessionExpiring;
+
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
             root.Padding = new Padding(18);
             root.ColumnCount = 1;
-            root.RowCount = 4;
+            root.RowCount = 5;
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
@@ -184,12 +198,46 @@ namespace Esp32SerialMonitor
             clearButton.Click += delegate { outputTextBox.Clear(); };
             connectionLayout.Controls.Add(clearButton, 6, 1);
 
+            Panel remoteCard = new Panel();
+            remoteCard.Dock = DockStyle.Top;
+            remoteCard.Height = 68;
+            remoteCard.BackColor = Color.White;
+            remoteCard.Padding = new Padding(14);
+            remoteCard.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(remoteCard, 0, 2);
+
+            TableLayoutPanel remoteLayout = new TableLayoutPanel();
+            remoteLayout.Dock = DockStyle.Fill;
+            remoteLayout.ColumnCount = 3;
+            remoteLayout.RowCount = 1;
+            remoteLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155F));
+            remoteLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            remoteLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210F));
+            remoteCard.Controls.Add(remoteLayout);
+
+            Label remoteTitleLabel = CreateFieldLabel("Zdalny podgląd");
+            remoteTitleLabel.Anchor = AnchorStyles.Left;
+            remoteLayout.Controls.Add(remoteTitleLabel, 0, 0);
+
+            remoteStatusLabel = new Label();
+            remoteStatusLabel.Dock = DockStyle.Fill;
+            remoteStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            remoteStatusLabel.Text = "Podgląd wyłączony";
+            remoteStatusLabel.ForeColor = Color.FromArgb(112, 122, 134);
+            remoteStatusLabel.Font = new Font("Segoe UI Semibold", 9.5F, FontStyle.Bold, GraphicsUnit.Point);
+            remoteLayout.Controls.Add(remoteStatusLabel, 1, 0);
+
+            remoteShareButton = CreatePrimaryButton("Udostępnij podgląd");
+            remoteShareButton.Enabled = false;
+            remoteShareButton.Click += RemoteShareButtonClick;
+            remoteLayout.Controls.Add(remoteShareButton, 2, 0);
+
             Panel outputCard = new Panel();
             outputCard.Dock = DockStyle.Fill;
             outputCard.BackColor = Color.White;
             outputCard.Padding = new Padding(1);
             outputCard.Margin = new Padding(0, 0, 0, 12);
-            root.Controls.Add(outputCard, 0, 2);
+            root.Controls.Add(outputCard, 0, 3);
 
             outputTextBox = new RichTextBox();
             outputTextBox.Dock = DockStyle.Fill;
@@ -213,7 +261,7 @@ namespace Esp32SerialMonitor
             sendLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             sendLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
             sendLayout.Margin = new Padding(0);
-            root.Controls.Add(sendLayout, 0, 3);
+            root.Controls.Add(sendLayout, 0, 4);
 
             Label sendLabel = CreateFieldLabel("Wyślij do ESP32");
             sendLabel.Margin = new Padding(0, 0, 0, 6);
@@ -449,6 +497,7 @@ namespace Esp32SerialMonitor
             refreshButton.Enabled = !connected;
             inputTextBox.Enabled = connected;
             sendButton.Enabled = connected;
+            remoteShareButton.Enabled = connected;
             clearButton.Enabled = true;
             connectButton.Enabled = connected || portComboBox.Items.Count > 0;
             connectButton.Text = connected ? "Rozłącz" : "Połącz";
@@ -471,6 +520,7 @@ namespace Esp32SerialMonitor
 
         private void Disconnect(string message)
         {
+            StopRemoteMonitor();
             try
             {
                 if (serialPort.IsOpen)
@@ -507,6 +557,10 @@ namespace Esp32SerialMonitor
 
                 if (!String.IsNullOrEmpty(received) && !isClosing && IsHandleCreated)
                 {
+                    if (remoteMonitorService.IsActive)
+                    {
+                        remoteMonitorService.Enqueue(received);
+                    }
                     BeginInvoke((MethodInvoker)delegate { AppendReceivedText(received); });
                 }
             }
@@ -603,10 +657,156 @@ namespace Esp32SerialMonitor
                 MessageBoxIcon.Error);
         }
 
-        private void MainFormClosing(object sender, FormClosingEventArgs e)
+        private void RemoteShareButtonClick(object sender, EventArgs e)
         {
+            if (remoteMonitorService.IsActive)
+            {
+                StopRemoteMonitor();
+                return;
+            }
+
+            if (!serialPort.IsOpen)
+            {
+                return;
+            }
+
+            remoteMonitorService.Start();
+        }
+
+        private async void StopRemoteMonitor()
+        {
+            if (!remoteMonitorService.IsActive)
+            {
+                return;
+            }
+
+            remoteShareButton.Enabled = false;
+            try
+            {
+                using (System.Threading.CancellationTokenSource stopTimeout =
+                    new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                {
+                    await remoteMonitorService.StopAsync(stopTimeout.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                ShowRemoteNotice("Zakończono podgląd bez wysłania całej oczekującej kolejki.");
+            }
+            catch (Exception ex)
+            {
+                ShowRemoteNotice("Nie udało się poprawnie zakończyć zdalnego podglądu: " + ex.Message);
+            }
+        }
+
+        private void RemoteMonitorStateChanged(RemoteMonitorState state)
+        {
+            if (isClosing || !IsHandleCreated)
+            {
+                return;
+            }
+
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (state == RemoteMonitorState.Stopped)
+                {
+                    remoteShareButton.Text = "Udostępnij podgląd";
+                    remoteShareButton.Enabled = serialPort.IsOpen;
+                    remoteStatusLabel.Text = "Podgląd wyłączony";
+                    remoteStatusLabel.ForeColor = Color.FromArgb(112, 122, 134);
+                }
+                else
+                {
+                    remoteShareButton.Text = "Zakończ udostępnianie";
+                    remoteShareButton.Enabled = true;
+                    remoteStatusLabel.Text = state == RemoteMonitorState.Connected
+                        ? "● Podgląd aktywny"
+                        : "● Błąd wysyłania — ponawianie";
+                    remoteStatusLabel.ForeColor = state == RemoteMonitorState.Connected
+                        ? Color.FromArgb(31, 142, 82)
+                        : Color.FromArgb(205, 130, 22);
+                }
+            });
+        }
+
+        private void RemoteMonitorQueueOverflowed()
+        {
+            ShowRemoteNotice("Utracono najstarszy fragment zdalnego logu — kolejka jest pełna.");
+        }
+
+        private void RemoteMonitorDiagnosticMessage(string message)
+        {
+            ShowRemoteNotice(
+                message + Environment.NewLine +
+                "Pełny log: " + RemoteMonitorService.DiagnosticLogPath);
+        }
+
+        private void RemoteMonitorSessionExpiring()
+        {
+            ShowRemoteNotice("Zdalny podgląd zakończy się automatycznie za 5 minut.");
+        }
+
+        private void ShowRemoteNotice(string message)
+        {
+            if (!isClosing && IsHandleCreated)
+            {
+                BeginInvoke((MethodInvoker)delegate { AppendSystemMessage(message); });
+            }
+        }
+
+        private async void MainFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.WindowsShutDown ||
+                e.CloseReason == CloseReason.TaskManagerClosing)
+            {
+                systemShutdownRequested = true;
+                isClosing = true;
+                Enabled = false;
+                portRefreshTimer.Stop();
+                if (closeCancellation != null)
+                {
+                    closeCancellation.Cancel();
+                }
+                return;
+            }
+
+            if (closeCleanupCompleted)
+            {
+                return;
+            }
+
+            e.Cancel = true;
+            if (closeCleanupStarted)
+            {
+                return;
+            }
+
+            closeCleanupStarted = true;
             isClosing = true;
+            Enabled = false;
             portRefreshTimer.Stop();
+
+            closeCancellation = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try
+            {
+                await remoteMonitorService.StopAsync(closeCancellation.Token);
+            }
+            catch
+            {
+                // Zamknięcie ma globalny limit czasu; niewysłana końcówka może zostać porzucona.
+            }
+            finally
+            {
+                closeCancellation.Dispose();
+                closeCancellation = null;
+            }
+
+            if (systemShutdownRequested)
+            {
+                return;
+            }
+
+            remoteMonitorService.Dispose();
 
             try
             {
@@ -622,6 +822,9 @@ namespace Esp32SerialMonitor
             {
                 // Zamknięcie aplikacji powinno być bezproblemowe także po odłączeniu urządzenia.
             }
+
+            closeCleanupCompleted = true;
+            Close();
         }
     }
 }
