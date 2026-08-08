@@ -21,10 +21,19 @@ nietechnicznych. Program nie wymaga instalacji — wystarczy uruchomić plik EXE
 Zdalny podgląd wyłączy się automatycznie po 30 minutach. Można potem rozpocząć
 nową sesję tym samym przyciskiem. Chwilowy brak internetu nie zatrzymuje
 lokalnego monitora ani połączenia z urządzeniem — program zachowa oczekujące
-dane w pamięci i będzie ponawiał próbę w tle.
+dane w pamięci i będzie ponawiał próbę w tle. Kolejka ma ograniczony rozmiar;
+po jej zapełnieniu program usuwa najstarsze dane i informuje o tym użytkownika.
+
+Po kliknięciu **Udostępnij podgląd** zawartość odbierana z portu COM jest
+przesyłana przez HTTPS do zewnętrznej usługi `ntfy.sh`. Dane są udostępniane
+serwisowi prowadzącemu konsultację, ale może je odczytać każda osoba znająca
+adres kanału. Kanał nie wymaga logowania ani tokenu dostępu. Nie należy włączać
+zdalnego podglądu, jeżeli urządzenie może wysyłać hasła, tokeny lub inne dane
+wrażliwe. Przed rozpoczęciem każdej sesji program wyświetla te informacje i
+prosi użytkownika o potwierdzenie.
 
 Adres kanału jest skonfigurowany przez administratora. Użytkownik nie musi
-wprowadzać adresu serwera, tokenu ani żadnych innych parametrów.
+wprowadzać adresu serwera ani innych parametrów.
 
 ## Podgląd WWW
 

@@ -17,12 +17,17 @@ namespace Esp32SerialMonitor
 
     internal sealed class RemoteMonitorService : IDisposable
     {
-        // Prywatny, stały adres przekazywany administratorowi poza repozytorium klienta.
+        // Stały temat ntfy używany przez aplikację i stronę podglądu; dostęp nie wymaga logowania.
         internal const string RemoteTopicUrl = "https://ntfy.sh/kotl-serial-069tjbkhj57qsrf3co24sxg08xyglhcq";
 
         private const int MaximumMessageBytes = 4096;
         private const int MaximumQueueBytes = 256 * 1024;
+        private const int RateLimitBurst = 60;
+        private const int TimerIntervalMilliseconds = 250;
         private static readonly object DiagnosticLogLock = new object();
+        private static readonly TimeSpan MaximumBatchDelay = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan RateLimitReplenishment = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan SessionDuration = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan ExpirationWarningTime = TimeSpan.FromMinutes(25);
         private static readonly HttpClient HttpClient = CreateHttpClient();
@@ -30,10 +35,17 @@ namespace Esp32SerialMonitor
         private readonly object bufferLock = new object();
         private readonly StringBuilder buffer = new StringBuilder();
         private readonly SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
+        private readonly CancellationTokenSource lifetimeCancellation = new CancellationTokenSource();
         private readonly Timer timer;
         private bool active;
         private bool disposed;
         private bool expirationWarningRaised;
+        private int bufferByteCount;
+        private int consecutiveFailures;
+        private double requestTokens = RateLimitBurst;
+        private DateTime bufferStartedUtc;
+        private DateTime rateLimitUpdatedUtc = DateTime.UtcNow;
+        private DateTime retryNotBeforeUtc = DateTime.MinValue;
         private DateTime sessionStartedUtc;
 
         internal event Action<RemoteMonitorState> StateChanged;
@@ -74,6 +86,8 @@ namespace Esp32SerialMonitor
             {
                 ThrowIfDisposed();
                 buffer.Clear();
+                bufferByteCount = 0;
+                bufferStartedUtc = DateTime.MinValue;
                 active = true;
                 expirationWarningRaised = false;
                 sessionStartedUtc = DateTime.UtcNow;
@@ -81,7 +95,7 @@ namespace Esp32SerialMonitor
 
             WriteDiagnostic("Rozpoczęto sesję zdalnego podglądu.", false, null);
             RaiseStateChanged(RemoteMonitorState.Connected);
-            timer.Change(1000, 1000);
+            timer.Change(TimerIntervalMilliseconds, TimerIntervalMilliseconds);
         }
 
         internal void Enqueue(string text)
@@ -99,55 +113,63 @@ namespace Esp32SerialMonitor
                     return;
                 }
 
-                buffer.Append(text);
-                int excessBytes = Encoding.UTF8.GetByteCount(buffer.ToString()) - MaximumQueueBytes;
-                if (excessBytes > 0)
+                if (buffer.Length == 0)
                 {
-                    int charactersToRemove = CharactersForByteLimit(buffer.ToString(), excessBytes);
-                    buffer.Remove(0, charactersToRemove);
-                    overflowed = true;
+                    bufferStartedUtc = DateTime.UtcNow;
                 }
+                buffer.Append(text);
+                bufferByteCount += Encoding.UTF8.GetByteCount(text);
+                overflowed = TrimBufferToLimitLocked();
             }
 
             if (overflowed)
             {
-                Action handler = QueueOverflowed;
-                if (handler != null)
-                {
-                    handler();
-                }
+                RaiseQueueOverflowed();
             }
         }
 
-        internal async Task StopAsync()
+        internal Task StopAsync()
         {
-            timer.Change(Timeout.Infinite, Timeout.Infinite);
+            return StopAsync(CancellationToken.None);
+        }
+
+        internal async Task StopAsync(CancellationToken cancellationToken)
+        {
             lock (bufferLock)
             {
+                ThrowIfDisposed();
                 active = false;
             }
 
-            await sendLock.WaitAsync().ConfigureAwait(false);
+            timer.Change(Timeout.Infinite, Timeout.Infinite);
+            bool lockTaken = false;
             try
             {
-                await SendBufferedDataAsync(true).ConfigureAwait(false);
+                await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lockTaken = true;
+                await SendBufferedDataAsync(true, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                sendLock.Release();
+                if (lockTaken)
+                {
+                    sendLock.Release();
+                }
                 RaiseStateChanged(RemoteMonitorState.Stopped);
             }
         }
 
         private async void TimerTick(object state)
         {
-            if (!await sendLock.WaitAsync(0).ConfigureAwait(false))
-            {
-                return;
-            }
-
+            bool lockTaken = false;
             try
             {
+                if (!await sendLock.WaitAsync(0, lifetimeCancellation.Token).ConfigureAwait(false))
+                {
+                    return;
+                }
+                lockTaken = true;
+
                 bool isActive;
                 DateTime started;
                 bool warn;
@@ -173,11 +195,19 @@ namespace Esp32SerialMonitor
                     Action warningHandler = SessionExpiring;
                     if (warningHandler != null)
                     {
-                        warningHandler();
+                        try
+                        {
+                            warningHandler();
+                        }
+                        catch (Exception ex)
+                        {
+                            WriteDiagnostic(
+                                "Błąd obsługi ostrzeżenia o końcu sesji: " + ex.Message,
+                                false,
+                                ex.ToString());
+                        }
                     }
                 }
-
-                await SendBufferedDataAsync(false).ConfigureAwait(false);
 
                 if (DateTime.UtcNow - started >= SessionDuration)
                 {
@@ -186,42 +216,117 @@ namespace Esp32SerialMonitor
                     {
                         active = false;
                     }
-                    await SendBufferedDataAsync(true).ConfigureAwait(false);
+                    await SendBufferedDataAsync(true, lifetimeCancellation.Token).ConfigureAwait(false);
                     RaiseStateChanged(RemoteMonitorState.Stopped);
                 }
+                else
+                {
+                    await SendBufferedDataAsync(false, lifetimeCancellation.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Zamykanie usługi przerywa oczekujący callback timera.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose może zakończyć timer tuż przed rozpoczęciem callbacku.
+            }
+            catch (Exception ex)
+            {
+                WriteDiagnostic(
+                    "Błąd callbacku zdalnego podglądu: " + GetExceptionMessage(ex),
+                    false,
+                    ex.ToString());
             }
             finally
             {
-                sendLock.Release();
+                if (lockTaken)
+                {
+                    sendLock.Release();
+                }
             }
         }
 
-        private async Task SendBufferedDataAsync(bool finalAttempt)
+        private async Task SendBufferedDataAsync(bool finalAttempt, CancellationToken cancellationToken)
         {
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 string chunk;
+                int chunkBytes;
+                DateTime chunkStartedUtc;
+                TimeSpan waitTime;
                 lock (bufferLock)
                 {
                     if (buffer.Length == 0)
                     {
+                        bufferByteCount = 0;
+                        bufferStartedUtc = DateTime.MinValue;
                         return;
                     }
 
-                    int length = CharactersForByteLimit(buffer.ToString(), MaximumMessageBytes);
-                    chunk = buffer.ToString(0, length);
-                    buffer.Remove(0, length);
+                    DateTime now = DateTime.UtcNow;
+                    bool fullMessageReady = bufferByteCount >= MaximumMessageBytes;
+                    bool batchExpired = bufferStartedUtc != DateTime.MinValue &&
+                        now - bufferStartedUtc >= MaximumBatchDelay;
+                    if (!finalAttempt && !fullMessageReady && !batchExpired)
+                    {
+                        return;
+                    }
+
+                    waitTime = GetSendDelayLocked(now);
+                    if (waitTime > TimeSpan.Zero)
+                    {
+                        chunk = null;
+                        chunkBytes = 0;
+                        chunkStartedUtc = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        ConsumeRequestTokenLocked(now);
+                        int length = CharactersWithinByteLimit(buffer, MaximumMessageBytes);
+                        chunk = buffer.ToString(0, length);
+                        chunkBytes = Utf8ByteCount(buffer, 0, length);
+                        chunkStartedUtc = bufferStartedUtc;
+                        buffer.Remove(0, length);
+                        bufferByteCount -= chunkBytes;
+                        if (buffer.Length == 0)
+                        {
+                            bufferByteCount = 0;
+                            bufferStartedUtc = DateTime.MinValue;
+                        }
+                    }
                 }
 
+                if (waitTime > TimeSpan.Zero)
+                {
+                    if (!finalAttempt)
+                    {
+                        return;
+                    }
+                    await Task.Delay(waitTime, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                TimeSpan? serverBackoff = null;
                 try
                 {
-                    int chunkBytes = Encoding.UTF8.GetByteCount(chunk);
                     WriteDiagnostic("Próba wysłania " + chunkBytes + " bajtów.", false, null);
                     using (StringContent content = new StringContent(chunk, Encoding.UTF8, "text/plain"))
-                    using (HttpResponseMessage response = await HttpClient.PostAsync(RemoteTopicUrl, content).ConfigureAwait(false))
+                    using (HttpResponseMessage response = await HttpClient.PostAsync(
+                        RemoteTopicUrl,
+                        content,
+                        cancellationToken).ConfigureAwait(false))
                     {
                         if (!response.IsSuccessStatusCode)
                         {
+                            if ((int)response.StatusCode == 429)
+                            {
+                                serverBackoff = GetRetryDelay(response);
+                            }
+
                             string responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                             if (responseBody.Length > 500)
                             {
@@ -239,31 +344,25 @@ namespace Esp32SerialMonitor
                             false,
                             null);
                     }
+                    lock (bufferLock)
+                    {
+                        consecutiveFailures = 0;
+                        retryNotBeforeUtc = DateTime.MinValue;
+                    }
                     RaiseStateChanged(RemoteMonitorState.Connected);
+                }
+                catch (OperationCanceledException)
+                {
+                    RestoreChunk(chunk, chunkBytes, chunkStartedUtc);
+                    throw;
                 }
                 catch (Exception ex)
                 {
-                    bool overflowed = false;
-                    lock (bufferLock)
-                    {
-                        buffer.Insert(0, chunk);
-                        int excessBytes = Encoding.UTF8.GetByteCount(buffer.ToString()) - MaximumQueueBytes;
-                        if (excessBytes > 0)
-                        {
-                            buffer.Remove(0, CharactersForByteLimit(buffer.ToString(), excessBytes));
-                            overflowed = true;
-                        }
-                    }
-                    if (overflowed)
-                    {
-                        Action overflowHandler = QueueOverflowed;
-                        if (overflowHandler != null)
-                        {
-                            overflowHandler();
-                        }
-                    }
+                    RestoreChunk(chunk, chunkBytes, chunkStartedUtc);
+                    TimeSpan retryDelay = ApplyFailureBackoff(serverBackoff);
                     WriteDiagnostic(
-                        "Błąd wysyłania: " + GetExceptionMessage(ex),
+                        "Błąd wysyłania; kolejna próba najwcześniej za " +
+                        Math.Ceiling(retryDelay.TotalSeconds) + " s: " + GetExceptionMessage(ex),
                         true,
                         ex.ToString());
                     RaiseStateChanged(RemoteMonitorState.Retrying);
@@ -272,21 +371,150 @@ namespace Esp32SerialMonitor
 
                 if (!finalAttempt)
                 {
-                    // Wszystkie już oczekujące paczki są wysyłane kolejno w tym samym cyklu.
-                    continue;
+                    // Zwykły cykl timera wysyła najwyżej jedną paczkę.
+                    return;
                 }
+
+                continue;
             }
         }
 
-        private static int CharactersForByteLimit(string text, int byteLimit)
+        private TimeSpan GetSendDelayLocked(DateTime now)
+        {
+            if (retryNotBeforeUtc > now)
+            {
+                return retryNotBeforeUtc - now;
+            }
+
+            RefillRequestTokensLocked(now);
+            if (requestTokens >= 1D)
+            {
+                return TimeSpan.Zero;
+            }
+
+            double missingTokens = 1D - requestTokens;
+            return TimeSpan.FromTicks((long)Math.Ceiling(
+                RateLimitReplenishment.Ticks * missingTokens));
+        }
+
+        private void ConsumeRequestTokenLocked(DateTime now)
+        {
+            RefillRequestTokensLocked(now);
+            requestTokens = Math.Max(0D, requestTokens - 1D);
+        }
+
+        private void RefillRequestTokensLocked(DateTime now)
+        {
+            if (now <= rateLimitUpdatedUtc)
+            {
+                return;
+            }
+
+            requestTokens = Math.Min(
+                RateLimitBurst,
+                requestTokens + (now - rateLimitUpdatedUtc).TotalMilliseconds /
+                    RateLimitReplenishment.TotalMilliseconds);
+            rateLimitUpdatedUtc = now;
+        }
+
+        private TimeSpan ApplyFailureBackoff(TimeSpan? serverBackoff)
+        {
+            lock (bufferLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                TimeSpan delay;
+                if (serverBackoff.HasValue)
+                {
+                    delay = serverBackoff.Value;
+                    requestTokens = 0D;
+                    rateLimitUpdatedUtc = now;
+                }
+                else
+                {
+                    consecutiveFailures++;
+                    double seconds = Math.Min(
+                        MaximumRetryDelay.TotalSeconds,
+                        Math.Pow(2D, Math.Min(consecutiveFailures, 5)));
+                    delay = TimeSpan.FromSeconds(seconds);
+                }
+
+                if (delay < TimeSpan.FromSeconds(1))
+                {
+                    delay = TimeSpan.FromSeconds(1);
+                }
+                retryNotBeforeUtc = now + delay;
+                return delay;
+            }
+        }
+
+        private static TimeSpan GetRetryDelay(HttpResponseMessage response)
+        {
+            if (response.Headers.RetryAfter != null)
+            {
+                if (response.Headers.RetryAfter.Delta.HasValue)
+                {
+                    return response.Headers.RetryAfter.Delta.Value;
+                }
+                if (response.Headers.RetryAfter.Date.HasValue)
+                {
+                    TimeSpan delay = response.Headers.RetryAfter.Date.Value.UtcDateTime - DateTime.UtcNow;
+                    if (delay > TimeSpan.Zero)
+                    {
+                        return delay;
+                    }
+                }
+            }
+            return RateLimitReplenishment;
+        }
+
+        private void RestoreChunk(string chunk, int chunkBytes, DateTime chunkStartedUtc)
+        {
+            bool overflowed;
+            lock (bufferLock)
+            {
+                buffer.Insert(0, chunk);
+                bufferByteCount += chunkBytes;
+                if (bufferStartedUtc == DateTime.MinValue ||
+                    (chunkStartedUtc != DateTime.MinValue && chunkStartedUtc < bufferStartedUtc))
+                {
+                    bufferStartedUtc = chunkStartedUtc;
+                }
+                overflowed = TrimBufferToLimitLocked();
+            }
+            if (overflowed)
+            {
+                RaiseQueueOverflowed();
+            }
+        }
+
+        private bool TrimBufferToLimitLocked()
+        {
+            int excessBytes = bufferByteCount - MaximumQueueBytes;
+            if (excessBytes <= 0)
+            {
+                return false;
+            }
+
+            int charactersToRemove = CharactersToRemoveForBytes(buffer, excessBytes);
+            int removedBytes = Utf8ByteCount(buffer, 0, charactersToRemove);
+            buffer.Remove(0, charactersToRemove);
+            bufferByteCount -= removedBytes;
+            if (buffer.Length == 0)
+            {
+                bufferByteCount = 0;
+                bufferStartedUtc = DateTime.MinValue;
+            }
+            return true;
+        }
+
+        private static int CharactersWithinByteLimit(StringBuilder text, int byteLimit)
         {
             int bytes = 0;
             int index = 0;
             while (index < text.Length)
             {
-                int characterLength = Char.IsHighSurrogate(text[index]) && index + 1 < text.Length &&
-                    Char.IsLowSurrogate(text[index + 1]) ? 2 : 1;
-                int characterBytes = Encoding.UTF8.GetByteCount(text.Substring(index, characterLength));
+                int characterLength;
+                int characterBytes = Utf8CharacterBytes(text, index, out characterLength);
                 if (bytes + characterBytes > byteLimit)
                 {
                     break;
@@ -294,7 +522,56 @@ namespace Esp32SerialMonitor
                 bytes += characterBytes;
                 index += characterLength;
             }
-            return Math.Max(1, index);
+            return index;
+        }
+
+        private static int CharactersToRemoveForBytes(StringBuilder text, int bytesToRemove)
+        {
+            int bytes = 0;
+            int index = 0;
+            while (index < text.Length && bytes < bytesToRemove)
+            {
+                int characterLength;
+                bytes += Utf8CharacterBytes(text, index, out characterLength);
+                index += characterLength;
+            }
+            return index;
+        }
+
+        private static int Utf8ByteCount(StringBuilder text, int startIndex, int characterCount)
+        {
+            int bytes = 0;
+            int endIndex = startIndex + characterCount;
+            int index = startIndex;
+            while (index < endIndex)
+            {
+                int characterLength;
+                bytes += Utf8CharacterBytes(text, index, out characterLength);
+                index += characterLength;
+            }
+            return bytes;
+        }
+
+        private static int Utf8CharacterBytes(StringBuilder text, int index, out int characterLength)
+        {
+            char character = text[index];
+            if (Char.IsHighSurrogate(character) && index + 1 < text.Length &&
+                Char.IsLowSurrogate(text[index + 1]))
+            {
+                characterLength = 2;
+                return 4;
+            }
+
+            characterLength = 1;
+            if (character <= 0x7F)
+            {
+                return 1;
+            }
+            if (character <= 0x7FF)
+            {
+                return 2;
+            }
+            return 3;
         }
 
         private static HttpClient CreateHttpClient()
@@ -355,7 +632,14 @@ namespace Esp32SerialMonitor
                 Action<string> handler = DiagnosticMessage;
                 if (handler != null)
                 {
-                    handler(message);
+                    try
+                    {
+                        handler(message);
+                    }
+                    catch
+                    {
+                        // Handler diagnostyki nie może przerwać mechanizmu ponawiania.
+                    }
                 }
             }
         }
@@ -365,7 +649,30 @@ namespace Esp32SerialMonitor
             Action<RemoteMonitorState> handler = StateChanged;
             if (handler != null)
             {
-                handler(state);
+                try
+                {
+                    handler(state);
+                }
+                catch (Exception ex)
+                {
+                    WriteDiagnostic("Błąd obsługi zmiany stanu: " + ex.Message, false, ex.ToString());
+                }
+            }
+        }
+
+        private void RaiseQueueOverflowed()
+        {
+            Action handler = QueueOverflowed;
+            if (handler != null)
+            {
+                try
+                {
+                    handler();
+                }
+                catch (Exception ex)
+                {
+                    WriteDiagnostic("Błąd obsługi przepełnienia kolejki: " + ex.Message, false, ex.ToString());
+                }
             }
         }
 
@@ -379,13 +686,26 @@ namespace Esp32SerialMonitor
 
         public void Dispose()
         {
-            if (disposed)
+            lock (bufferLock)
             {
-                return;
+                if (disposed)
+                {
+                    return;
+                }
+                disposed = true;
+                active = false;
             }
-            disposed = true;
-            timer.Dispose();
+
+            lifetimeCancellation.Cancel();
+            using (ManualResetEvent callbacksFinished = new ManualResetEvent(false))
+            {
+                if (timer.Dispose(callbacksFinished))
+                {
+                    callbacksFinished.WaitOne();
+                }
+            }
             sendLock.Dispose();
+            lifetimeCancellation.Dispose();
         }
     }
 }

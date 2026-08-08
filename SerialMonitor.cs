@@ -58,6 +58,8 @@ namespace Esp32SerialMonitor
         private readonly object receiveLock = new object();
 
         private bool isClosing;
+        private bool closeCleanupStarted;
+        private bool closeCleanupCompleted;
 
         public MainForm()
         {
@@ -666,6 +668,20 @@ namespace Esp32SerialMonitor
                 return;
             }
 
+            DialogResult consent = MessageBox.Show(
+                "Zdalny podgląd wyśle dane odebrane z portu COM do zewnętrznej usługi ntfy.sh.\n\n" +
+                "Dane może odczytać każda osoba znająca adres kanału. Przy pełnej kolejce " +
+                "najstarsze fragmenty mogą zostać usunięte.\n\n" +
+                "Czy rozpocząć udostępnianie?",
+                "Zdalny podgląd — potwierdzenie",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (consent != DialogResult.Yes)
+            {
+                return;
+            }
+
             remoteMonitorService.Start();
         }
 
@@ -677,7 +693,22 @@ namespace Esp32SerialMonitor
             }
 
             remoteShareButton.Enabled = false;
-            await remoteMonitorService.StopAsync();
+            try
+            {
+                using (System.Threading.CancellationTokenSource stopTimeout =
+                    new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                {
+                    await remoteMonitorService.StopAsync(stopTimeout.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                ShowRemoteNotice("Zakończono podgląd bez wysłania całej oczekującej kolejki.");
+            }
+            catch (Exception ex)
+            {
+                ShowRemoteNotice("Nie udało się poprawnie zakończyć zdalnego podglądu: " + ex.Message);
+            }
         }
 
         private void RemoteMonitorStateChanged(RemoteMonitorState state)
@@ -735,18 +766,34 @@ namespace Esp32SerialMonitor
             }
         }
 
-        private void MainFormClosing(object sender, FormClosingEventArgs e)
+        private async void MainFormClosing(object sender, FormClosingEventArgs e)
         {
+            if (closeCleanupCompleted)
+            {
+                return;
+            }
+
+            e.Cancel = true;
+            if (closeCleanupStarted)
+            {
+                return;
+            }
+
+            closeCleanupStarted = true;
             isClosing = true;
             portRefreshTimer.Stop();
 
             try
             {
-                remoteMonitorService.StopAsync().GetAwaiter().GetResult();
+                using (System.Threading.CancellationTokenSource closeTimeout =
+                    new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                {
+                    await remoteMonitorService.StopAsync(closeTimeout.Token);
+                }
             }
             catch
             {
-                // Nie blokuj zamykania, jeśli ostatnia próba wysłania się nie powiedzie.
+                // Zamknięcie ma globalny limit czasu; niewysłana końcówka może zostać porzucona.
             }
             remoteMonitorService.Dispose();
 
@@ -764,6 +811,9 @@ namespace Esp32SerialMonitor
             {
                 // Zamknięcie aplikacji powinno być bezproblemowe także po odłączeniu urządzenia.
             }
+
+            closeCleanupCompleted = true;
+            Close();
         }
     }
 }

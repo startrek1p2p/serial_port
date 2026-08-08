@@ -165,6 +165,7 @@
       const TOPIC = "kotl-serial-069tjbkhj57qsrf3co24sxg08xyglhcq";
       const CLEAR_MARKER_KEY = `esp32-monitor-clear-marker:${TOPIC}`;
       const MAX_VISIBLE_CHARACTERS = 500000;
+      const MAX_REMEMBERED_MESSAGE_IDS = 2000;
 
       const terminal = document.getElementById("terminal");
       const status = document.getElementById("status");
@@ -178,6 +179,10 @@
       let pausedBuffer = "";
       let lastMessageId = null;
       let stream = null;
+      let reconnectTimer = null;
+      let reconnectDelayMilliseconds = 1000;
+      const seenMessageIds = new Set();
+      const seenMessageIdOrder = [];
 
       function loadClearMarker() {
         try {
@@ -222,23 +227,37 @@
         }
       }
 
-      function connect() {
-        const since = loadClearMarker() || "10m";
+      function rememberMessageId(messageId) {
+        if (seenMessageIds.has(messageId)) return false;
+
+        seenMessageIds.add(messageId);
+        seenMessageIdOrder.push(messageId);
+        if (seenMessageIdOrder.length > MAX_REMEMBERED_MESSAGE_IDS) {
+          seenMessageIds.delete(seenMessageIdOrder.shift());
+        }
+        return true;
+      }
+
+      function connect(sinceMarker) {
+        const since = sinceMarker || lastMessageId || loadClearMarker() || "10m";
         const streamUrl =
           `https://ntfy.sh/${encodeURIComponent(TOPIC)}/sse?since=${encodeURIComponent(since)}`;
 
-        stream = new EventSource(streamUrl);
+        const source = new EventSource(streamUrl);
+        stream = source;
 
-        stream.onopen = () => {
+        source.onopen = () => {
+          reconnectDelayMilliseconds = 1000;
           setConnectionState(true, "Połączono");
         };
 
-        stream.onmessage = (event) => {
+        source.onmessage = (event) => {
           try {
             const message = JSON.parse(event.data);
             if (message.event === "message" && typeof message.message === "string") {
               if (typeof message.id === "string" && message.id) {
                 lastMessageId = message.id;
+                if (!rememberMessageId(message.id)) return;
               }
               appendText(message.message);
             }
@@ -247,8 +266,20 @@
           }
         };
 
-        stream.onerror = () => {
+        source.onerror = () => {
+          if (stream !== source) return;
+
+          source.close();
+          stream = null;
           setConnectionState(false, "Przerwano — ponawianie…");
+          if (reconnectTimer) return;
+
+          const resumeFrom = lastMessageId || loadClearMarker() || "10m";
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connect(resumeFrom);
+          }, reconnectDelayMilliseconds);
+          reconnectDelayMilliseconds = Math.min(reconnectDelayMilliseconds * 2, 30000);
         };
       }
 
@@ -286,6 +317,7 @@
       });
 
       window.addEventListener("beforeunload", () => {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
         if (stream) stream.close();
       });
     })();
