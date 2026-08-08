@@ -40,12 +40,14 @@ namespace Esp32SerialMonitor
         private bool active;
         private bool disposed;
         private bool expirationWarningRaised;
+        private bool overflowWarningRaised;
         private int bufferByteCount;
         private int consecutiveFailures;
         private double requestTokens = RateLimitBurst;
         private DateTime bufferStartedUtc;
         private DateTime rateLimitUpdatedUtc = DateTime.UtcNow;
         private DateTime retryNotBeforeUtc = DateTime.MinValue;
+        private DateTime serverRetryNotBeforeUtc = DateTime.MinValue;
         private DateTime sessionStartedUtc;
 
         internal event Action<RemoteMonitorState> StateChanged;
@@ -82,19 +84,44 @@ namespace Esp32SerialMonitor
 
         internal void Start()
         {
+            bool serverBackoffActive;
+            bool sessionCanStart;
+            TimeSpan serverWaitTime;
             lock (bufferLock)
             {
                 ThrowIfDisposed();
+                DateTime now = DateTime.UtcNow;
                 buffer.Clear();
                 bufferByteCount = 0;
                 bufferStartedUtc = DateTime.MinValue;
-                active = true;
+                consecutiveFailures = 0;
+                retryNotBeforeUtc = DateTime.MinValue;
                 expirationWarningRaised = false;
-                sessionStartedUtc = DateTime.UtcNow;
+                overflowWarningRaised = false;
+                sessionStartedUtc = now;
+                serverWaitTime = serverRetryNotBeforeUtc > now
+                    ? serverRetryNotBeforeUtc - now
+                    : TimeSpan.Zero;
+                serverBackoffActive = serverWaitTime > TimeSpan.Zero;
+                sessionCanStart = serverWaitTime < SessionDuration;
+                active = sessionCanStart;
+            }
+
+            if (!sessionCanStart)
+            {
+                WriteDiagnostic(
+                    "Serwer nadal ogranicza wysyłanie. Spróbuj ponownie za około " +
+                    Math.Ceiling(serverWaitTime.TotalMinutes) + " min.",
+                    true,
+                    null);
+                RaiseStateChanged(RemoteMonitorState.Stopped);
+                return;
             }
 
             WriteDiagnostic("Rozpoczęto sesję zdalnego podglądu.", false, null);
-            RaiseStateChanged(RemoteMonitorState.Connected);
+            RaiseStateChanged(serverBackoffActive
+                ? RemoteMonitorState.Retrying
+                : RemoteMonitorState.Connected);
             timer.Change(TimerIntervalMilliseconds, TimerIntervalMilliseconds);
         }
 
@@ -119,7 +146,11 @@ namespace Esp32SerialMonitor
                 }
                 buffer.Append(text);
                 bufferByteCount += Encoding.UTF8.GetByteCount(text);
-                overflowed = TrimBufferToLimitLocked();
+                if (TrimBufferToLimitLocked() && !overflowWarningRaised)
+                {
+                    overflowWarningRaised = true;
+                    overflowed = true;
+                }
             }
 
             if (overflowed)
@@ -348,6 +379,7 @@ namespace Esp32SerialMonitor
                     {
                         consecutiveFailures = 0;
                         retryNotBeforeUtc = DateTime.MinValue;
+                        serverRetryNotBeforeUtc = DateTime.MinValue;
                     }
                     RaiseStateChanged(RemoteMonitorState.Connected);
                 }
@@ -359,7 +391,21 @@ namespace Esp32SerialMonitor
                 catch (Exception ex)
                 {
                     RestoreChunk(chunk, chunkBytes, chunkStartedUtc);
-                    TimeSpan retryDelay = ApplyFailureBackoff(serverBackoff);
+                    bool sessionEndedForBackoff;
+                    TimeSpan retryDelay = ApplyFailureBackoff(
+                        serverBackoff,
+                        out sessionEndedForBackoff);
+                    if (sessionEndedForBackoff)
+                    {
+                        timer.Change(Timeout.Infinite, Timeout.Infinite);
+                        WriteDiagnostic(
+                            "Serwer wymaga oczekiwania dłuższego niż pozostały czas sesji. " +
+                            "Zdalny podgląd został zakończony.",
+                            true,
+                            ex.ToString());
+                        RaiseStateChanged(RemoteMonitorState.Stopped);
+                        return;
+                    }
                     WriteDiagnostic(
                         "Błąd wysyłania; kolejna próba najwcześniej za " +
                         Math.Ceiling(retryDelay.TotalSeconds) + " s: " + GetExceptionMessage(ex),
@@ -381,9 +427,12 @@ namespace Esp32SerialMonitor
 
         private TimeSpan GetSendDelayLocked(DateTime now)
         {
-            if (retryNotBeforeUtc > now)
+            DateTime nextRetryUtc = retryNotBeforeUtc > serverRetryNotBeforeUtc
+                ? retryNotBeforeUtc
+                : serverRetryNotBeforeUtc;
+            if (nextRetryUtc > now)
             {
-                return retryNotBeforeUtc - now;
+                return nextRetryUtc - now;
             }
 
             RefillRequestTokensLocked(now);
@@ -417,17 +466,22 @@ namespace Esp32SerialMonitor
             rateLimitUpdatedUtc = now;
         }
 
-        private TimeSpan ApplyFailureBackoff(TimeSpan? serverBackoff)
+        private TimeSpan ApplyFailureBackoff(
+            TimeSpan? serverBackoff,
+            out bool sessionEndedForBackoff)
         {
             lock (bufferLock)
             {
                 DateTime now = DateTime.UtcNow;
+                sessionEndedForBackoff = false;
                 TimeSpan delay;
                 if (serverBackoff.HasValue)
                 {
                     delay = serverBackoff.Value;
                     requestTokens = 0D;
                     rateLimitUpdatedUtc = now;
+                    consecutiveFailures = 0;
+                    retryNotBeforeUtc = DateTime.MinValue;
                 }
                 else
                 {
@@ -442,9 +496,30 @@ namespace Esp32SerialMonitor
                 {
                     delay = TimeSpan.FromSeconds(1);
                 }
-                retryNotBeforeUtc = now + delay;
+
+                if (serverBackoff.HasValue)
+                {
+                    serverRetryNotBeforeUtc = AddDelayWithoutOverflow(now, delay);
+                    TimeSpan remainingSessionTime = SessionDuration - (now - sessionStartedUtc);
+                    if (active &&
+                        (remainingSessionTime <= TimeSpan.Zero || delay >= remainingSessionTime))
+                    {
+                        active = false;
+                        sessionEndedForBackoff = true;
+                    }
+                }
+                else
+                {
+                    retryNotBeforeUtc = AddDelayWithoutOverflow(now, delay);
+                }
                 return delay;
             }
+        }
+
+        private static DateTime AddDelayWithoutOverflow(DateTime value, TimeSpan delay)
+        {
+            TimeSpan maximumDelay = DateTime.MaxValue - value;
+            return delay >= maximumDelay ? DateTime.MaxValue : value + delay;
         }
 
         private static TimeSpan GetRetryDelay(HttpResponseMessage response)
@@ -479,7 +554,11 @@ namespace Esp32SerialMonitor
                 {
                     bufferStartedUtc = chunkStartedUtc;
                 }
-                overflowed = TrimBufferToLimitLocked();
+                overflowed = TrimBufferToLimitLocked() && !overflowWarningRaised;
+                if (overflowed)
+                {
+                    overflowWarningRaised = true;
+                }
             }
             if (overflowed)
             {

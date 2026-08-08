@@ -60,6 +60,8 @@ namespace Esp32SerialMonitor
         private bool isClosing;
         private bool closeCleanupStarted;
         private bool closeCleanupCompleted;
+        private bool systemShutdownRequested;
+        private System.Threading.CancellationTokenSource closeCancellation;
 
         public MainForm()
         {
@@ -668,20 +670,6 @@ namespace Esp32SerialMonitor
                 return;
             }
 
-            DialogResult consent = MessageBox.Show(
-                "Zdalny podgląd wyśle dane odebrane z portu COM do zewnętrznej usługi ntfy.sh.\n\n" +
-                "Dane może odczytać każda osoba znająca adres kanału. Przy pełnej kolejce " +
-                "najstarsze fragmenty mogą zostać usunięte.\n\n" +
-                "Czy rozpocząć udostępnianie?",
-                "Zdalny podgląd — potwierdzenie",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            if (consent != DialogResult.Yes)
-            {
-                return;
-            }
-
             remoteMonitorService.Start();
         }
 
@@ -768,6 +756,20 @@ namespace Esp32SerialMonitor
 
         private async void MainFormClosing(object sender, FormClosingEventArgs e)
         {
+            if (e.CloseReason == CloseReason.WindowsShutDown ||
+                e.CloseReason == CloseReason.TaskManagerClosing)
+            {
+                systemShutdownRequested = true;
+                isClosing = true;
+                Enabled = false;
+                portRefreshTimer.Stop();
+                if (closeCancellation != null)
+                {
+                    closeCancellation.Cancel();
+                }
+                return;
+            }
+
             if (closeCleanupCompleted)
             {
                 return;
@@ -781,20 +783,29 @@ namespace Esp32SerialMonitor
 
             closeCleanupStarted = true;
             isClosing = true;
+            Enabled = false;
             portRefreshTimer.Stop();
 
+            closeCancellation = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
             try
             {
-                using (System.Threading.CancellationTokenSource closeTimeout =
-                    new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3)))
-                {
-                    await remoteMonitorService.StopAsync(closeTimeout.Token);
-                }
+                await remoteMonitorService.StopAsync(closeCancellation.Token);
             }
             catch
             {
                 // Zamknięcie ma globalny limit czasu; niewysłana końcówka może zostać porzucona.
             }
+            finally
+            {
+                closeCancellation.Dispose();
+                closeCancellation = null;
+            }
+
+            if (systemShutdownRequested)
+            {
+                return;
+            }
+
             remoteMonitorService.Dispose();
 
             try

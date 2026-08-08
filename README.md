@@ -29,8 +29,7 @@ przesyłana przez HTTPS do zewnętrznej usługi `ntfy.sh`. Dane są udostępnian
 serwisowi prowadzącemu konsultację, ale może je odczytać każda osoba znająca
 adres kanału. Kanał nie wymaga logowania ani tokenu dostępu. Nie należy włączać
 zdalnego podglądu, jeżeli urządzenie może wysyłać hasła, tokeny lub inne dane
-wrażliwe. Przed rozpoczęciem każdej sesji program wyświetla te informacje i
-prosi użytkownika o potwierdzenie.
+wrażliwe.
 
 Adres kanału jest skonfigurowany przez administratora. Użytkownik nie musi
 wprowadzać adresu serwera ani innych parametrów.
